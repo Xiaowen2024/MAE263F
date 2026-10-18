@@ -1,0 +1,6 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+
+# The homework handout is not part of the code submission.
+homework_1/HW1_2026.pdf
