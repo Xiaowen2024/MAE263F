@@ -1,0 +1,305 @@
+\documentclass[letterpaper, 10 pt, conference]{ieeeconf}
+\IEEEoverridecommandlockouts
+\overrideIEEEmargins
+
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{algorithm}
+\usepackage[noend]{algpseudocode}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+
+\input{numbers}
+
+\newcommand{\vx}{\mathbf{x}}
+\newcommand{\vq}{\mathbf{q}}
+\newcommand{\vu}{\mathbf{u}}
+\newcommand{\vf}{\mathbf{f}}
+\newcommand{\vp}{\mathbf{p}}
+\newcommand{\vt}{\mathbf{t}}
+\newcommand{\M}{\mathbf{M}}
+\newcommand{\R}{\mathbf{R}}
+\algrenewcommand\algorithmicrequire{\textbf{Input:}}
+\algrenewcommand\algorithmicensure{\textbf{Output:}}
+
+\title{\LARGE \bf
+Do Learned Corrections Improve 3D Cable Control?\\
+Midterm Progress Report
+}
+
+\author{Xiaowen Yuan%
+\thanks{MAE-263F, Fall 2026, University of California, Los Angeles. Individual project; the team is unchanged from the proposal. Code: \texttt{final\_project/} in the course repository.}}
+
+\begin{document}
+
+\maketitle
+\thispagestyle{empty}
+\pagestyle{empty}
+
+\begin{abstract}
+This project asks whether adding a learned correction to a 3D discrete elastic rod (DER) model helps a planner choose gripper motions that control a cable better than a calibrated physics-only DER. Since the proposal, I have built and verified the differentiable 3D DER solver that both models share: an implicit-Euler/Newton stepper with a clamped end and a driven gripper, with gradients from an adjoint of the converged Newton system. The solver reproduces the course's DER code to \HWdiff\,m and converges to the elastica of a heavy cantilever and to closed-form axial and torsion solutions. It converges in the time step and the number of nodes, and its gradients agree with finite differences to \GradWorst\ (relative). With this solver I calibrated the physics-only baseline and ran the first open-loop planning test. Under matched physics, calibration recovers the stiffnesses and damping to within \CalMatchedWorst\ (relative). Under a controlled nonquadratic-bending mismatch, the calibrated baseline fits its training motions to \CalMisTrain\,mm but predicts held-out motions only to \CalMisTest\,mm. Plans made with it replay with \PlanGapRatio\ times the tracking error of plans made with the true physics (\PlanBaseRep\ vs.\ \PlanOracleRep\,mm). That gap is what the hybrid model must close.
+\end{abstract}
+
+%-------------------------------------------------------------------------------
+\section{Summary of the Proposal and Changes}
+\label{sec:summary}
+
+\emph{Project.} A single cable hangs under gravity with one end clamped and the other held by a virtual gripper (Fig.~\ref{fig:schematic}). The task is to move the gripper so that selected interior nodes follow target paths in 3D. Two models share one differentiable DER solver: a \emph{baseline} whose stiffness and damping are calibrated from trajectories, and a \emph{hybrid} that adds one small learned term. Each model plans gripper motions by gradient descent through its own rollouts. The plans are then replayed open-loop in a reference simulator. The main outcome is the replayed tracking error, measured separately from each model's prediction error. Related systems combine differentiable rods with learned corrections~\cite{chen2025deform}, benchmark differentiable manipulation of deformable linear objects~\cite{cao2026dlolab}, or plan cable routing through a differentiable rod model~\cite{ying2026routing}. This project isolates what adding the correction changes when the solver, data and planner are held fixed.
+
+\emph{Progress.} Three parts of the proposal's plan are done. (1) The 3D solver works with clamp and gripper boundary conditions. (2) Its forward and gradient computations are verified (Sec.~\ref{sec:verification}), as the proposal required before any fitting or planning. (3) Calibration and the first paired planning test run end to end for the baseline (Sec.~\ref{sec:results}). The hybrid model and the DisMech replay remain.
+
+\emph{Changes since the proposal, and why.}
+\begin{enumerate}
+\item \emph{Reference data.} The training and replay reference is currently my own solver, run either with the true parameters (matched) or with an added quartic bending term (mismatch). DisMech~\cite{choi2024dismech} is not yet connected. Its Python release needs a separate Python~3.13 environment and an adapter that converts its states into my degrees of freedom, including the twist angles. I chose to finish and verify the differentiable solver first, against independent references: the course DER code, the elastica, and closed-form axial and torsion solutions. Connecting DisMech is the first item of the remaining work (Sec.~\ref{sec:next}).
+\item \emph{Exact Jacobians from automatic differentiation.} Each element's energy is written once in JAX. Forces and Hessians come from automatic differentiation, which also differentiates through the time-parallel transport of the reference frame. The hand-derived Hessians from the homework are approximate (they are not even symmetric). The adjoint needs the exact Jacobian of the converged residual, so they could not be reused.
+\item \emph{Model details fixed.} The damping is mass-proportional viscous damping, $-c\M\dot\vq$. The mismatch is a hardening bending law with characteristic curvature $\kappa_c=15$\,m$^{-1}$ (Sec.~\ref{sec:model}). The planner uses L-BFGS-B~\cite{byrd1995lbfgsb}, with box bounds on the spline control points as the travel limit.
+\end{enumerate}
+
+%-------------------------------------------------------------------------------
+\section{Model of the Physical System}
+\label{sec:model}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/schematic.pdf}
+\caption{Side view of the benchmark at rest (computed shape, $N=21$ nodes). Left: clamp, which fixes $\vx_0,\vx_1,\theta^0$. Right: gripper with pose $(\vp,\R)$, which prescribes $\vx_{N-2},\vx_{N-1},\theta^{N-2}$. Circles: the tracked interior nodes 5, 10, 15. Inset: the frames on one edge.}
+\label{fig:schematic}
+\end{figure}
+
+\emph{Degrees of freedom.} The cable is discretized into $N$ nodes $\vx_k\in\mathbb{R}^3$ and $N-1$ edges $\mathbf{e}^k=\vx_{k+1}-\vx_k$ with tangents $\vt^k$. Each edge carries an adapted reference frame $(\vt^k,\mathbf{a}_1^k,\mathbf{a}_2^k)$ and a material frame rotated from it by the angle $\theta^k$ (Fig.~\ref{fig:schematic}, inset). The DOF vector is $\vq=[\vx_0,\theta^0,\vx_1,\dots,\vx_{N-1}]\in\mathbb{R}^{4N-1}$. The reference frame is carried from step to step by time-parallel transport~\cite{bergou2010viscous}, so it is not a DOF.
+
+\emph{Energies.} With undeformed edge lengths $\bar l_k$ and Voronoi lengths $\Delta l_k$ \cite{bergou2008},
+\begin{align}
+E_s&=\sum_k \tfrac12 EA\,\big(|\mathbf{e}^k|/\bar l_k-1\big)^2\,\bar l_k, \label{eq:Es}\\
+E_b&=\sum_k \frac{EI\,|\boldsymbol\kappa_k-\bar{\boldsymbol\kappa}_k|^2}{2\Delta l_k}
++\frac{EI_{nl}\,|\boldsymbol\kappa_k-\bar{\boldsymbol\kappa}_k|^4}{4\Delta l_k^3}, \label{eq:Eb}\\
+E_t&=\sum_k \tfrac12 GJ\,(\tau_k-\bar\tau_k)^2/\Delta l_k,\quad \tau_k=\theta^k-\theta^{k-1}+m_k^{\mathrm{ref}}, \label{eq:Et}
+\end{align}
+where $\boldsymbol\kappa_k=(\kappa_{1},\kappa_{2})_k$ are the material curvatures at interior node $k$ and $m^{\mathrm{ref}}_k$ is the reference twist. The baseline uses $EI_{nl}=0$, i.e.\ the course model. The mismatch reference uses $EI_{nl}=EI/\kappa_c^2$. Its bending moment is $M=EI\,\kappa(1+\kappa^2/\kappa_c^2)$, 2 to 3.4 times the linear value at the curvatures in the resting loop (15--23\,m$^{-1}$).
+
+\emph{Forces.} Elastic forces are $-\nabla_{\vq}(E_s+E_b+E_t)$. Gravity acts on the lumped node masses. Damping is $-c\M\dot\vq$. The equations of motion are $\M\ddot\vq=-\nabla E+\mathbf{F}_g-c\M\dot\vq$.
+
+\emph{Boundary conditions.} The clamp fixes $\vx_0,\vx_1,\theta^0$. The gripper holds the last edge rigidly. Its pose is a position $\vp(t)$ and a rotation $\R(t)$ relative to its reference pose, in which the last edge has tangent $\vt_0$ and material director $\mathbf{m}_{1,0}$. The gripper prescribes
+\begin{equation}
+\vx_{N-1}=\vp,\;\; \vx_{N-2}=\vp-\bar l\,\R\vt_0,\;\;
+\mathbf{m}_1^{N-2}(\theta^{N-2})=\R\,\mathbf{m}_{1,0}.
+\label{eq:gripper}
+\end{equation}
+The last condition is solved for $\theta^{N-2}$ as a signed angle and unwrapped near its previous value, so rolls beyond $2\pi$ are handled. All of~\eqref{eq:gripper} is differentiable in $(\vp,\R)$.
+
+\emph{Benchmark scene.} $L=0.5$\,m, radius $2$\,mm, $E=10$\,MPa, $\nu=0.5$, $\rho=1200$\,kg/m$^3$ ($EI=1.26\times10^{-4}$\,N\,m$^2$, gravity bending length $(EI/\rho Ag)^{1/3}=9.5$\,cm), $c=2$\,s$^{-1}$, $N=21$, $\Delta t=10$\,ms. Starting from the straight cable, the gripper moves to 60\% of the span and the cable settles into the hanging loop of Fig.~\ref{fig:schematic}. A \emph{motion program} is a 1.5\,s cubic B-spline (6 control points; the first is pinned so motions start at rest) for the gripper translation and for its rotation vector.
+
+%-------------------------------------------------------------------------------
+\section{Algorithms}
+\label{sec:algorithms}
+
+Algorithm~\ref{alg:step} is one time step. The residual of implicit Euler on the free DOFs $\mathcal{F}$ is
+\begin{equation}
+\vf(\vq)=\tfrac{\M}{\Delta t}\Big(\tfrac{\vq-\vq_n}{\Delta t}-\vu_n\Big)+c\M\tfrac{\vq-\vq_n}{\Delta t}+\nabla E(\vq)-\mathbf{F}_g,
+\label{eq:residual}
+\end{equation}
+and its Jacobian $\mathbf{A}=\partial\vf_{\mathcal F}/\partial\vq_{\mathcal F}$ is assembled from per-element Hessians. Because the reference frame inside the energy is transported from the \emph{previous} step, $E(\vq)$ is a well-defined function during the step and $\vf=\nabla\Phi$ is the gradient of the incremental potential $\Phi(\vq)=\frac{1}{2\Delta t^2}\|\vq-\vq_n-\Delta t\vu_n\|^2_{\M}+\frac{c}{2\Delta t}\|\vq-\vq_n\|^2_{\M}+E(\vq)-\mathbf{F}_g\!\cdot\vq$. Newton is therefore safeguarded as a minimizer of $\Phi$: an indefinite $\mathbf{A}$ is shifted and the step is backtracked (Algorithm~\ref{alg:step}). This was necessary: with plain Newton, a 2\,mm gripper jump that stretched the adjacent edge by 8\% made $\mathbf{A}$ indefinite and Newton diverged in one of ten reference programs. Near the root the safeguard is inactive, so the converged answer and its derivatives are unchanged. Each element energy is a scalar function of its 6 (stretch) or 11 (bend/twist) local DOFs. \texttt{jax.hessian} is vectorized over elements and scatter-added.
+
+\begin{algorithm}[t]
+\caption{Implicit 3D DER step with gripper (forward)}
+\label{alg:step}
+\begin{algorithmic}[1]
+\Require $\vq_n,\vu_n$, frames $\mathbf{a}^k_{1,n}$, ref.\ twist $m^{\mathrm{ref}}_n$, gripper $(\vp,\R)$, parameters $\boldsymbol\beta=(EI,GJ,c,\dots)$
+\State $\vq\gets\vq_n+\Delta t\,\vu_n$ \Comment{predictor}
+\State $\vq_{\mathcal C}\gets$ clamp values and gripper map~\eqref{eq:gripper}
+\Repeat
+  \State $\vt^k\gets$ tangents of $\vq$; $\mathbf{a}^k_1\gets$ transport $\mathbf{a}^k_{1,n}$ from $\vt^k_n$ to $\vt^k$
+  \State $\mathbf{m}^k\gets$ rotate $(\mathbf{a}_1^k,\mathbf{a}_2^k)$ by $\theta^k$; $\boldsymbol\kappa_k,\tau_k\gets$ curvature, twist
+  \State $\vf\gets$~\eqref{eq:residual};\; $\mathbf{A}\gets\partial\vf_{\mathcal F}/\partial\vq_{\mathcal F}$ (autodiff)
+  \If{$\lambda_{\min}(\mathbf{A})\le0$}
+    \State $\mathbf{A}\gets\mathbf{A}+\mu\mathbf{I}$ with $\mu>-\lambda_{\min}$ \Comment{safeguard}
+  \EndIf
+  \State $\mathbf{d}\gets\mathbf{A}^{-1}\vf_{\mathcal F}$;\; $\alpha\gets1$
+  \While{$\Phi(\vq-\alpha\mathbf{d})>\Phi(\vq)-10^{-4}\alpha\,\vf_{\mathcal F}\!\cdot\mathbf{d}$}
+    \State $\alpha\gets\alpha/2$ \Comment{backtracking}
+  \EndWhile
+  \State $\vq_{\mathcal F}\gets\vq_{\mathcal F}-\alpha\,\mathbf{d}$
+\Until{$\|\vf_{\mathcal F}\|_\infty<\varepsilon$ ($\varepsilon=10^{-10}$\,N)}
+\State $\vu_{n+1}\gets(\vq-\vq_n)/\Delta t$; update $\mathbf{a}^k_1$, $m^{\mathrm{ref}}$
+\Ensure $\vq_{n+1}=\vq,\ \vu_{n+1},\ \mathbf{a}_{1,n+1},\ m^{\mathrm{ref}}_{n+1}$
+\end{algorithmic}
+\end{algorithm}
+
+\emph{Gradients (Algorithm~\ref{alg:adjoint}).} The Newton loop itself is not differentiated. At the converged root $\vf_{\mathcal F}(\vq^*(\boldsymbol\pi),\boldsymbol\pi)=\mathbf 0$. Here $\boldsymbol\pi$ collects the previous state, the parameters $\boldsymbol\beta$ and the prescribed values $\vq_{\mathcal C}$. By the implicit function theorem, an upstream gradient $\bar\vq$ is pulled back as $\boldsymbol\lambda=\mathbf{A}^{-T}\bar\vq_{\mathcal F}$, $\bar{\boldsymbol\pi}=-\boldsymbol\lambda^{T}\partial\vf_{\mathcal F}/\partial\boldsymbol\pi$, plus $\bar\vq_{\mathcal C}$ passed straight to the boundary values. The same idea is used for differentiable cloth~\cite{liang2019cloth}. The product $\boldsymbol\lambda^T\partial\vf/\partial\boldsymbol\pi$ is one reverse-mode pass through~\eqref{eq:residual}. Any differentiable change to the energy, including a learned term, therefore gets exact gradients without new derivations. The steps are chained with \texttt{lax.scan}, so reverse mode through a rollout costs one linear solve per step.
+
+\begin{algorithm}[t]
+\caption{Adjoint of one step (backward)}
+\label{alg:adjoint}
+\begin{algorithmic}[1]
+\Require converged $\vq^*$, saved inputs $\boldsymbol\pi$, upstream gradient $\bar\vq$
+\State $\mathbf{A}\gets\partial\vf_{\mathcal F}/\partial\vq_{\mathcal F}$ at $\vq^*$;\; solve $\mathbf{A}^T\boldsymbol\lambda=\bar\vq_{\mathcal F}$
+\State $\bar{\boldsymbol\pi}\gets\mathrm{VJP}\big[\boldsymbol\pi\mapsto\vf_{\mathcal F}(\vq^*,\boldsymbol\pi)\big](-\boldsymbol\lambda)$
+\State $\bar{\boldsymbol\pi}_{\vq_{\mathcal C}}\mathrel{+}=\bar\vq_{\mathcal C}$ \Comment{prescribed DOFs pass directly}
+\Ensure $\bar{\boldsymbol\pi}$ = gradients w.r.t.\ previous state, $\boldsymbol\beta$, gripper DOFs
+\end{algorithmic}
+\end{algorithm}
+
+\emph{Calibration and planning (Algorithm~\ref{alg:outer}).} Both outer problems use L-BFGS-B~\cite{byrd1995lbfgsb} on rollout losses, with gradients from Algorithm~\ref{alg:adjoint}. Calibration fits $\log(EI,GJ,c)$ to the multi-step centerline error of whole training programs. Each rollout starts from the observed initial state, and programs are split into training and test sets as whole programs, never frame by frame. Planning freezes the model and optimizes the 15 free translation control points under box bounds of $\pm15$\,cm. The gripper rotation schedule is prescribed and shared by all planners. Every planner starts from the same initial guess (gripper held still) and gets the same loss weights and a budget of 40 iterations.
+
+\begin{algorithm}[t]
+\caption{Calibration (C) and planning (P)}
+\label{alg:outer}
+\begin{algorithmic}[1]
+\Require model, reference programs $\{(\vp,\R)_i,\ \mathbf{X}_i\}$ or targets $\mathbf{Y}$
+\For{L-BFGS-B iteration}
+  \State C: $\ell(\boldsymbol\beta)=\frac1{|I|}\sum_i\mathrm{mean}_{n,k}\|\vx_k^n(\boldsymbol\beta)-\mathbf{X}_{i,k}^n\|^2$
+  \State P: $\ell(\mathbf{C})=\mathrm{mean}_{n,k\in\mathcal T}\|\vx_k^n(\mathbf C)-\mathbf{Y}_k^n\|^2+w\|\Delta^2\mathbf C\|^2$
+  \State $\nabla\ell$ by Algorithm~\ref{alg:adjoint} through \texttt{lax.scan}; update
+\EndFor
+\State P only: replay the planned $\mathbf C$ open-loop in the reference
+\end{algorithmic}
+\end{algorithm}
+
+%-------------------------------------------------------------------------------
+\section{Preliminary Results}
+\label{sec:results}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/rollout.pdf}
+\caption{A held-out motion program (matched reference): cable snapshots at 0, 0.5, 1.0 and 1.5\,s (light to dark), the paths of the tracked nodes (dashed), and the gripper path (dotted). The clamp is the square at the origin.}
+\label{fig:rollout}
+\end{figure}
+
+\emph{Driven 3D cable.} Fig.~\ref{fig:rollout} shows one held-out motion program: the gripper translates by several centimeters and rotates about all three axes, and the loop swings out of plane. All 150 steps converged, with at most \RollMaxIter\ Newton iterations per step. A 150-step rollout takes \RollTime\,s and its gradient \GradTime\,s on a laptop CPU after compilation. That is fast enough to calibrate and plan with full multi-step gradients.
+
+\begin{table}[t]
+\caption{Calibration of the baseline (6 training, 4 held-out programs). Initial guess: $0.5\,EI$, $2\,GJ$, $0.3\,c$.}
+\label{tab:calib}
+\centering
+\footnotesize\setlength{\tabcolsep}{2.5pt}
+\begin{tabular}{lcc}
+\toprule
+ & Matched & Mismatch \\
+\midrule
+Fitted / true $EI$ & \CalMatchedEI & \CalMisEI \\
+Fitted / true $GJ$ & \CalMatchedGJ & \CalMisGJ \\
+Fitted / true $c$ & \CalMatchedC & \CalMisC \\
+Train RMSE, init.\ $\to$ fit [mm] & \CalMatchedTrainI{} $\to$ \CalMatchedTrain & \CalMisTrainI{} $\to$ \CalMisTrain \\
+Held-out RMSE, init.\ $\to$ fit [mm] & \CalMatchedTestI{} $\to$ \CalMatchedTest & \CalMisTestI{} $\to$ \CalMisTest \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/calibration.pdf}
+\caption{Calibration of the baseline. Left: best training centerline RMSE so far during L-BFGS-B (rejected line-search probes are omitted). Right: held-out RMSE over time for the fitted baseline in both conditions, and for the initial guess in the mismatch condition.}
+\label{fig:calib}
+\end{figure}
+
+\emph{Calibration.} Table~\ref{tab:calib} and Fig.~\ref{fig:calib} report the calibration on 6 training and 4 held-out programs of 150 steps each. Under matched physics, L-BFGS-B recovers all three parameters from a deliberately poor start in \CalMatchedNit\ iterations, to within \CalMatchedWorst. The held-out error falls from \CalMatchedTestI\,mm to \CalMatchedTest\,mm (Fig.~\ref{fig:calib}, blue). Multi-step trajectories therefore identify the bending, torsional and damping parameters, and the adjoint gradients are accurate enough to fit them. Under the mismatch, the best quadratic model reaches only \CalMisTrain\,mm on the training programs. It gets there by stiffening bending by \CalMisEIx$\times$ and softening torsion to \CalMisGJx$\times$. These values compensate for the missing hardening term rather than describe the cable, and the compensation does not transfer: the held-out error is \CalMisTest\,mm, \CalMisRatio$\times$ the training error. Three of the four held-out programs stay at \CalMisGood\,mm. The fourth has the largest gripper rotation (\CalMisBadRot\,rad), and the model departs from the reference after $t\approx1$\,s, reaching \CalMisBadMax\,mm (Fig.~\ref{fig:calib}, right). I suspect the too-soft torsion changes how the model responds to large rolls, but I have not confirmed this yet.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/planning.pdf}
+\caption{Open-loop planning under the mismatch reference for four held-out targets. Solid bars: tracking RMSE each planner predicts with its own model. Hatched bars: RMSE when its plan is replayed in the reference. Gray text: error if the gripper is held still.}
+\label{fig:planning}
+\end{figure}
+
+\emph{Planning and replay.} Fig.~\ref{fig:planning} shows the first paired planning test under the mismatch reference. The targets are the tracked-node paths of the four held-out programs. Holding the gripper still leaves \PlanIdle\,mm of tracking error. Both planners reduce it by about an order of magnitude within the budget. The \emph{oracle} plans with the reference physics itself, so its predicted and replayed errors coincide (\PlanOracleRep\,mm on average). This is the best result this planner can achieve on the benchmark. The calibrated baseline replays at \PlanBaseRep\,mm, \PlanGapRatio$\times$ the oracle. The gap is small on task~1 and largest on task~\PlanWorstTask, the program on which calibration also broke down. There the baseline predicted \PlanWorstPred\,mm but replayed at \PlanWorstRep\,mm, against \PlanWorstOracle\,mm for the oracle. A prediction more optimistic than the replay is the failure mode the proposal flagged: the planner exploits an error in its own model. The difference between the baseline and the oracle is the room the hybrid model has to improve on this benchmark.
+
+%-------------------------------------------------------------------------------
+\section{Verification}
+\label{sec:verification}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/verify_hw3.pdf}
+\caption{Tip height of the naturally curved clamped rod of Homework~3 ($N=20$, $\Delta t=10$\,ms). Top: tip height from the course DER code (thick gray) and this solver (dashed). Bottom: distance between the two tip positions.}
+\label{fig:hw3}
+\end{figure}
+
+\emph{Against the course DER code.} Fig.~\ref{fig:hw3} runs the Homework~3 rod with both codes. The course code is written independently in NumPy, with hand-derived gradients. The tip trajectories coincide: the largest difference over 2\,s is \HWdiff\,m, against a tip excursion of \HWexc\,mm. The remaining difference does not shrink when either tolerance is tightened, and I traced it to a deliberate modeling difference. The course code's hand-derived bending and twisting forces are exact when the frames are fresh ($\vq=\vq_n$). This solver also differentiates through the transport of the frame, and the two force evaluations differ in proportion to $|\vq-\vq_n|$ (I measured relative differences of $6\times10^{-3}$, $6\times10^{-4}$ and $6\times10^{-5}$ at $|\vq-\vq_n|=10^{-3},10^{-4},10^{-5}$). Both are consistent $O(\Delta t)$ discretizations, but only the exact derivative has a symmetric Jacobian and a potential, which the safeguarded Newton and the adjoint rely on. The JAX solver needs \HWiters\ Newton iterations per step on average to reach a residual of $10^{-12}$\,N.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/verify_cantilever.pdf}
+\caption{Static cantilever under self-weight. Left: tip deflection against the load parameter $\Lambda=wL^3/EI$, compared with Euler--Bernoulli ($\delta/L=\Lambda/8$) and the elastica. Right: relative error against the elastica at $\Lambda=5$ as the number of free edges increases.}
+\label{fig:cant}
+\end{figure}
+
+\emph{Cantilever under self-weight.} Fig.~\ref{fig:cant} checks the static large-deflection limit. The elastica $\theta''=-\Lambda(1-s)\cos\theta$, $\theta(0)=\theta'(1)=0$ is solved independently with a boundary-value solver; see~\cite{bisshopp1945} for the large-deflection cantilever problem. The DER follows the elastica across the whole range, including large loads where beam theory ($\delta/L=\Lambda/8$) fails. At $N=41$ it overestimates the deflection by a nearly constant \CantSmallErr\ at $\Lambda=0.1$ and \CantLargeErr\ at $\Lambda=30$. This offset has a simple cause, and it vanishes with refinement. The clamped node's Voronoi cell, over which its bending energy is integrated, extends half an edge into the clamp. That lengthens the effective cantilever by about $\Delta l/2$, and since $\delta\propto L^4$ the deflection is overestimated by about $2\Delta l/L$, which is 5.1\% at $N=41$. Accordingly, the error decreases at first order in the edge length (observed order \CantOrder, Fig.~\ref{fig:cant}, right).
+
+\begin{table}[t]
+\caption{Closed-form checks through the gripper boundary conditions, and adjoint vs.\ central finite-difference (FD) gradients of a 100-step 3D rollout.}
+\label{tab:checks}
+\centering
+\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lcc}
+\toprule
+Check & Theory / FD & Rel.\ error \\
+\midrule
+Axial pull, gripper force & $EA\,\delta/(L-2\bar l)$ & \AxialErr \\
+Gripper roll to $3\pi$, end moment & $GJ\phi/((N-2)\bar l)$ & \TwistErr \\
+Roll to $3\pi$, $\max|\theta^k-\text{linear}|$ & 0 & \TwistDev\,rad \\
+\midrule
+$\partial\ell/\partial EI$, $\partial\ell/\partial GJ$, $\partial\ell/\partial c$ & FD & \GradParams \\
+$\partial\ell/\partial$(translation, rotation ctrl) & FD & \GradCtrl \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\emph{Closed-form checks and gradients.} Table~\ref{tab:checks} first loads the cable through the gripper boundary conditions, with gravity off. Pulling the gripper axially gives the force $EA\,\delta/(L-2\bar l)$, because the clamp and the gripper each hold one end edge rigidly. Rolling the gripper to $\phi=3\pi$ gives the end moment $GJ\phi/((N-2)\bar l)$ and a linear distribution of $\theta^k$. This rolls past $2\pi$, so it exercises the angle unwrapping in~\eqref{eq:gripper} and the reference twist. The second half of the table checks the adjoint gradients of a 100-step 3D rollout against central finite differences with steps of $10^{-5}$ (relative for the parameters, absolute for the control points). The gradients are taken with respect to the material parameters and the spline control points.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/verify_convergence.pdf}
+\caption{Convergence on the benchmark scene. Left: error of all node positions after a 1\,s 3D motion, against a solution with $\Delta t=0.625$\,ms. Right: error of the mid-length point at rest and after the motion, against $N=161$.}
+\label{fig:conv}
+\end{figure}
+
+\emph{Convergence on the benchmark scene.} Fig.~\ref{fig:conv} shows that the solution converges at first order in the time step (observed order \ConvDtOrder), as implicit Euler should. It converges at order \ConvNOrder\ in the number of edges; this is measured against $N=161$, which inflates the ratio for the finest pair. At the planning settings ($\Delta t=10$\,ms, $N=21$), the discretization errors are \ConvDtErr\,mm in time and \ConvNErr\,mm in space. That is the same size as the planning errors above. The calibration and planning experiments compare models on the same discretization, so these errors do not bias the comparison, but they are not small in absolute terms. The DisMech replay will therefore use a converged reference, and I will check that the conclusions hold at finer settings.
+
+%-------------------------------------------------------------------------------
+\section{Remaining Work}
+\label{sec:next}
+
+\begin{enumerate}
+\item \emph{DisMech reference.} Write the state adapter (centerline $\to\vq$, with $\theta$ recovered from the material frame), cross-check matched rollouts against my solver, and add the quartic bending law to the DisMech reference.
+\item \emph{Hybrid model.} Add a learned energy term $\sum_k\Delta l_k\,\phi_w(\hat{\boldsymbol\kappa}_k)$, where $\phi_w$ is a small network of the curvature per unit length with $\phi_w(\mathbf 0)=\nabla\phi_w(\mathbf 0)=\mathbf 0$. Fit it on the same training programs, starting from the calibrated baseline. Forces and the adjoint follow automatically (Sec.~\ref{sec:algorithms}). If the remaining error turns out to be dissipative, the fallback is a force-level residual. This follows hybrid simulators such as~\cite{ajay2018augmenting,chen2025deform}.
+\item \emph{Benchmark.} Run the paired planning benchmark (baseline vs.\ hybrid) on more held-out targets, add speed limits, and report replayed RMSE, success at a fixed tolerance and planning time, under matched and mismatched physics.
+\end{enumerate}
+
+\begin{thebibliography}{10}
+
+\bibitem{bergou2008}
+M.~Bergou, M.~Wardetzky, S.~Robinson, B.~Audoly, and E.~Grinspun, ``Discrete elastic rods,'' \emph{ACM Transactions on Graphics}, vol.~27, no.~3, Art.~63, 2008.
+
+\bibitem{bergou2010viscous}
+M.~Bergou, B.~Audoly, E.~Vouga, M.~Wardetzky, and E.~Grinspun, ``Discrete viscous threads,'' \emph{ACM Transactions on Graphics}, vol.~29, no.~4, Art.~116, 2010.
+
+\bibitem{choi2024dismech}
+A.~Choi, R.~Jing, A.~P.~Sabelhaus, and M.~K.~Jawed, ``DisMech: A discrete differential geometry-based physical simulator for soft robots and structures,'' \emph{IEEE Robotics and Automation Letters}, vol.~9, no.~4, pp.~3483--3490, 2024.
+
+\bibitem{chen2025deform}
+Y.~Chen \emph{et al.}, ``Differentiable discrete elastic rods for real-time modeling of deformable linear objects,'' in \emph{Proc.\ 8th Conference on Robot Learning}, PMLR, vol.~270, pp.~2996--3014, 2025.
+
+\bibitem{cao2026dlolab}
+J.~Cao, Y.~Wang, Z.~Xiong, C.~Lin, Z.~Chen, and C.~Gan, ``DLO-Lab: Benchmarking deformable linear object manipulations with differentiable physics,'' in \emph{Proc.\ 43rd International Conference on Machine Learning}, PMLR, vol.~306, pp.~11581--11605, 2026.
+
+\bibitem{ying2026routing}
+C.~Ying and K.~Yamazaki, ``Trajectory generation for contact-based routing of deformable linear objects using model predictive control using differentiable simulations,'' \emph{Robotics and Autonomous Systems}, vol.~204, Art.~105562, 2026.
+
+\bibitem{liang2019cloth}
+J.~Liang, M.~C.~Lin, and V.~Koltun, ``Differentiable cloth simulation for inverse problems,'' in \emph{Advances in Neural Information Processing Systems}, vol.~32, 2019.
+
+\bibitem{byrd1995lbfgsb}
+R.~H.~Byrd, P.~Lu, J.~Nocedal, and C.~Zhu, ``A limited memory algorithm for bound constrained optimization,'' \emph{SIAM Journal on Scientific Computing}, vol.~16, no.~5, pp.~1190--1208, 1995.
+
+\bibitem{bisshopp1945}
+K.~E.~Bisshopp and D.~C.~Drucker, ``Large deflection of cantilever beams,'' \emph{Quarterly of Applied Mathematics}, vol.~3, no.~3, pp.~272--275, 1945.
+
+\bibitem{ajay2018augmenting}
+A.~Ajay, J.~Wu, N.~Fazeli, M.~Bauza, L.~P.~Kaelbling, J.~B.~Tenenbaum, and A.~Rodriguez, ``Augmenting physical simulators with stochastic neural networks: Case study of planar pushing and bouncing,'' in \emph{Proc.\ IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS)}, 2018.
+
+\end{thebibliography}
+
+\end{document}

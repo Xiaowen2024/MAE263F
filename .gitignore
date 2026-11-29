@@ -5,3 +5,13 @@ homework_3/output/
 
 # The homework handout is not part of the code submission.
 homework_1/HW1_2026.pdf
+
+# final project
+.pytest_cache/
+final_project/results/logs/
+
+# LaTeX build files
+*.aux
+*.log
+*.out
+*.synctex.gz
