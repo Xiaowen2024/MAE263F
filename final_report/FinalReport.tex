@@ -1,0 +1,313 @@
+\documentclass[letterpaper, 10 pt, conference]{ieeeconf}
+\IEEEoverridecommandlockouts
+\overrideIEEEmargins
+
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{algorithm}
+\usepackage[noend]{algpseudocode}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+
+\input{numbers}
+
+\newcommand{\vx}{\mathbf{x}}
+\newcommand{\vq}{\mathbf{q}}
+\newcommand{\vu}{\mathbf{u}}
+\newcommand{\vf}{\mathbf{f}}
+\newcommand{\vp}{\mathbf{p}}
+\newcommand{\vt}{\mathbf{t}}
+\newcommand{\M}{\mathbf{M}}
+\newcommand{\R}{\mathbf{R}}
+\newcommand{\kh}{\hat\kappa}
+\newcommand{\tauh}{\hat\tau}
+\algrenewcommand\algorithmicrequire{\textbf{Input:}}
+\algrenewcommand\algorithmicensure{\textbf{Output:}}
+
+\title{\LARGE \bf
+Do Learned Corrections Improve 3D Cable Control?\\
+A Paired Planning Benchmark with a Differentiable Discrete Elastic Rod
+}
+
+\author{Xiaowen Yuan%
+\thanks{MAE-263F, Fall 2026, University of California, Los Angeles. Individual project. Code, data and the scripts that produce every figure and number are in \texttt{final\_project/} of \url{https://github.com/Xiaowen2024/MAE263F}; the repository's \texttt{README.md} explains how to run them and links to all reports.}}
+
+\begin{document}
+
+\maketitle
+\thispagestyle{empty}
+\pagestyle{empty}
+
+\begin{abstract}
+A learned correction to a physics model is usually judged by how well it predicts, but a planner searches for the motions its model rates best and can exploit its errors. This project holds the solver, the data and the planner fixed and asks what one learned term changes in an executed 3D cable task. A differentiable discrete elastic rod with clamp and gripper boundary conditions and exact adjoint gradients is verified against closed forms, the course code and the independent simulator DisMech (agreement \DMsolverMatched\,$\mu$m). A calibrated baseline and a hybrid, which adds a small learned isotropic energy to the same rod, plan gripper motions so that three nodes follow given paths, and every plan is replayed in DisMech. Under a hardening bending law the baseline mispredicts held-out motions by \CalTestMismatch\,mm and the hybrid by \HybTestMismatch\,mm. Its plans replay at \RepHybridMismatch\,mm, equal to an oracle with the true physics, against \RepBaselineMismatch\,mm for the baseline; its predicted errors match the replays, and on larger rolls it avoids a baseline failure of \OodWorstBase\,mm. When the reference also contains time-discretization error, the hybrid still plans better, but its learned law is no longer physical.
+\end{abstract}
+
+%-------------------------------------------------------------------------------
+\section{Introduction}
+\label{sec:intro}
+
+A robot that manipulates a cable plans its motions with a model of the cable. Discrete elastic rods (DER)~\cite{bergou2008} model bending and twisting well, but a real cable's constitutive law is rarely the quadratic one in the model. Two remedies are common: calibrate the stiffness and damping of the physics model to data, or add a learned correction to it~\cite{ajay2018augmenting,chen2025deform}. Learned corrections are usually judged by how well they predict held-out motions. A planner, however, does not only predict: it searches for the motion its model says is best, and it can exploit exactly the states in which its model is wrong. Better prediction therefore does not guarantee better control.
+
+This project asks a narrower question: \emph{if the solver, the data and the planner are held fixed, what does adding one learned term to a calibrated DER change in the executed control task?} A cable hangs under gravity between a clamp and a gripper (Fig.~\ref{fig:schematic}). The gripper must move so that three interior nodes follow given 3D paths. Two models share one differentiable 3D DER solver: a \emph{baseline} whose bending stiffness, torsional stiffness and damping are calibrated from trajectories, and a \emph{hybrid} that adds a small learned energy term. Each model plans by gradient descent through its own rollouts, and each plan is replayed open-loop in an independent reference simulator, DisMech~\cite{choi2024dismech}. The main outcome is the replayed tracking error, reported next to each planner's own prediction of it.
+
+\emph{Related work.} Bergou et al.\ introduced DER, with material frames and parallel transport for bending and twist~\cite{bergou2008,bergou2010viscous}. DisMech implements DER with implicit time integration for soft robots and structures~\cite{choi2024dismech}; here it serves as the reference. Differentiable rods have been used for parameter calibration and manipulation benchmarks~\cite{cao2026dlolab} and for model-predictive routing of cables through fixtures~\cite{ying2026routing}. DEFORM combines a differentiable DER with learned corrections to the time update and evaluates predictions against measured cable motion~\cite{chen2025deform}; augmenting physics simulators with neural networks has also been studied for planar pushing and bouncing~\cite{ajay2018augmenting}. These works evaluate prediction, or control with a single model. This project isolates what one learned term changes in an executed task when the solver, the data and the planner are held fixed.
+
+The contributions are: (i) a differentiable 3D DER solver with clamp and gripper boundary conditions and exact adjoint gradients, verified against the course code, the elastica, closed forms and DisMech; (ii) a hybrid model whose learned term is an energy, so it inherits the solver's symmetric Jacobian and adjoint without new derivations; (iii) a paired benchmark under matched physics, a controlled constitutive mismatch, and a time-converged reference; and (iv) an account of where the hybrid's advantage comes from and where it would stop, using the strain range covered by the training data.
+
+%-------------------------------------------------------------------------------
+\section{Model of the Physical System}
+\label{sec:model}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/schematic.pdf}
+\caption{Side view of the benchmark at rest (computed shape, $N=21$ nodes). Left: clamp, which fixes $\vx_0,\vx_1,\theta^0$. Right: gripper with pose $(\vp,\R)$, which prescribes $\vx_{N-2},\vx_{N-1},\theta^{N-2}$. Circles: the tracked interior nodes 5, 10, 15. Inset: the frames on one edge.}
+\label{fig:schematic}
+\end{figure}
+
+\emph{Degrees of freedom.} The cable is discretized into $N$ nodes $\vx_k\in\mathbb{R}^3$ and $N-1$ edges $\mathbf{e}^k=\vx_{k+1}-\vx_k$ with tangents $\vt^k$. Each edge carries an adapted reference frame $(\vt^k,\mathbf{a}_1^k,\mathbf{a}_2^k)$ and a material frame rotated from it by the angle $\theta^k$ (Fig.~\ref{fig:schematic}, inset). The DOF vector is $\vq=[\vx_0,\theta^0,\vx_1,\dots,\vx_{N-1}]\in\mathbb{R}^{4N-1}$. The reference frame is carried from step to step by time-parallel transport~\cite{bergou2010viscous}.
+
+\emph{Energies.} With undeformed edge lengths $\bar l_k$ and Voronoi lengths $\Delta l_k$~\cite{bergou2008},
+\begin{align}
+E_s&=\sum_k \tfrac12 EA\,\big(|\mathbf{e}^k|/\bar l_k-1\big)^2\,\bar l_k, \label{eq:Es}\\
+E_b&=\sum_k \frac{EI\,|\boldsymbol\kappa_k-\bar{\boldsymbol\kappa}_k|^2}{2\Delta l_k}
++\frac{EI_{nl}\,|\boldsymbol\kappa_k-\bar{\boldsymbol\kappa}_k|^4}{4\Delta l_k^3}, \label{eq:Eb}\\
+E_t&=\sum_k \tfrac12 GJ\,(\tau_k-\bar\tau_k)^2/\Delta l_k,\quad \tau_k=\theta^k-\theta^{k-1}+m_k^{\mathrm{ref}}, \label{eq:Et}
+\end{align}
+where $\boldsymbol\kappa_k=(\kappa_{1},\kappa_{2})_k$ are the integrated material curvatures at interior node $k$ and $m^{\mathrm{ref}}_k$ is the reference twist. Physics-only models use $EI_{nl}=0$, the course model. The mismatch references use $EI_{nl}=EI/\kappa_c^2$ with $\kappa_c=15$\,m$^{-1}$: a hardening cable whose bending moment $M=EI\,\kh(1+\kh^2/\kappa_c^2)$ is 2 to 3.4 times the linear value at the curvatures of the resting loop ($\kh=|\boldsymbol\kappa-\bar{\boldsymbol\kappa}|/\Delta l$ is the curvature per unit length).
+
+\emph{Equations of motion.} $\M\ddot\vq=-\nabla E+\mathbf{F}_g-c\M\dot\vq$, with lumped masses $\M$, gravity $\mathbf{F}_g$ and mass-proportional damping.
+
+\emph{Boundary conditions.} The clamp fixes $\vx_0,\vx_1,\theta^0$. The gripper holds the last edge rigidly. Its pose is a position $\vp(t)$ and a rotation $\R(t)$ relative to its reference pose, in which the last edge has tangent $\vt_0$ and material director $\mathbf{m}_{1,0}$:
+\begin{equation}
+\vx_{N-1}=\vp,\;\; \vx_{N-2}=\vp-\bar l\,\R\vt_0,\;\;
+\mathbf{m}_1^{N-2}(\theta^{N-2})=\R\,\mathbf{m}_{1,0}.
+\label{eq:gripper}
+\end{equation}
+The last condition is solved for $\theta^{N-2}$ as a signed angle, unwrapped near its previous value. All of~\eqref{eq:gripper} is differentiable in $(\vp,\R)$.
+
+\emph{Benchmark scene.} $L=0.5$\,m, radius 2\,mm, $E=10$\,MPa, $\nu=0.5$, $\rho=1200$\,kg/m$^3$ ($EI=1.26\times10^{-4}$\,N\,m$^2$), $c=2$\,s$^{-1}$, $N=21$, $\Delta t=10$\,ms. From the straight cable, the gripper moves to 60\% of the span and the cable settles into the hanging loop of Fig.~\ref{fig:schematic}. A \emph{motion program} is a 1.5\,s cubic B-spline (6 control points, the first pinned so motions start at rest) for the gripper translation and for its rotation vector. Random programs draw control offsets with standard deviations 6\,cm (translation) and 0.4\,rad (rotation).
+
+%-------------------------------------------------------------------------------
+\section{Methods}
+\label{sec:methods}
+
+\subsection{Differentiable solver}
+
+One implicit-Euler step solves, on the free DOFs $\mathcal F$,
+\begin{equation}
+\vf(\vq)=\tfrac{\M}{\Delta t}\Big(\tfrac{\vq-\vq_n}{\Delta t}-\vu_n\Big)+c\M\tfrac{\vq-\vq_n}{\Delta t}+\nabla E(\vq)-\mathbf{F}_g=\mathbf 0,
+\label{eq:residual}
+\end{equation}
+with the constrained DOFs set by the clamp and~\eqref{eq:gripper} (Algorithm~\ref{alg:step}). Each element energy is written once in JAX; forces and the Jacobian $\mathbf{A}=\partial\vf_{\mathcal F}/\partial\vq_{\mathcal F}$ come from automatic differentiation, including through the time-parallel transport of the frame. Because that frame is transported from the previous step, $\vf$ is the gradient of an incremental potential $\Phi$, and Newton is safeguarded as a minimizer of $\Phi$ (shift of an indefinite $\mathbf A$, Armijo backtracking); near the root it is plain Newton.
+
+\begin{algorithm}[t]
+\caption{Implicit 3D DER step with gripper; adjoint}
+\label{alg:step}
+\begin{algorithmic}[1]
+\Require $\vq_n,\vu_n$, frames, gripper $(\vp,\R)$, parameters $\boldsymbol\beta$
+\State $\vq\gets\vq_n+\Delta t\,\vu_n$;\; $\vq_{\mathcal C}\gets$ clamp and~\eqref{eq:gripper}
+\Repeat
+  \State transport frames to $\vq$; strains $\boldsymbol\kappa_k,\tau_k$; $\vf$~\eqref{eq:residual}; $\mathbf A$ (autodiff)
+  \State $\mathbf A\gets\mathbf A+\mu\mathbf I$ if $\lambda_{\min}(\mathbf A)\le0$;\; $\mathbf d\gets\mathbf A^{-1}\vf_{\mathcal F}$
+  \State $\vq_{\mathcal F}\gets\vq_{\mathcal F}-\alpha\mathbf d$, $\alpha$ by backtracking on $\Phi$
+\Until{$\|\vf_{\mathcal F}\|_\infty<10^{-10}$\,N}
+\Ensure $\vq_{n+1}$, $\vu_{n+1}$, frames, reference twist
+\Statex \textbf{Backward} (upstream gradient $\bar\vq$):
+\State solve $\mathbf{A}^T\boldsymbol\lambda=\bar\vq_{\mathcal F}$ at the converged $\vq^*$
+\State $\bar{\boldsymbol\pi}\gets\mathrm{VJP}[\boldsymbol\pi\mapsto\vf_{\mathcal F}(\vq^*,\boldsymbol\pi)](-\boldsymbol\lambda)$;\; $\bar{\boldsymbol\pi}_{\vq_{\mathcal C}}\mathrel{+}=\bar\vq_{\mathcal C}$
+\end{algorithmic}
+\end{algorithm}
+
+\emph{Gradients.} The Newton loop is not differentiated. At the converged root, $\vf_{\mathcal F}(\vq^*(\boldsymbol\pi),\boldsymbol\pi)=\mathbf 0$, where $\boldsymbol\pi$ collects the previous state, the parameters and the prescribed values. By the implicit function theorem an upstream gradient is pulled back with one linear solve and one reverse-mode pass through~\eqref{eq:residual} (Algorithm~\ref{alg:step}, backward), as in differentiable cloth~\cite{liang2019cloth}. Steps are chained with \texttt{lax.scan}. \emph{Any differentiable change to the energy, including a learned term, gets exact gradients with no new derivation.} A 150-step rollout takes \RollTime\,s and its gradient \GradTime\,s on a laptop CPU.
+
+\subsection{Baseline and hybrid models}
+
+\emph{Baseline.} The quadratic DER ($EI_{nl}=0$) with unknown $\boldsymbol\beta=(EI,GJ,c)$, fitted in log space.
+
+\emph{Hybrid.} The baseline energy plus one learned term,
+\begin{equation}
+\begin{aligned}
+E_w&=\sum_k \Delta l_k\,\phi_w\big(\kh_k,\tauh_k\big),\\
+\phi_w&=s_E\big[g_w(\mathbf z)-g_w(\mathbf 0)-\nabla g_w(\mathbf 0)\cdot z_0\tanh(\mathbf z/z_0)\big],
+\end{aligned}
+\label{eq:hybrid}
+\end{equation}
+where $\kh_k=|\boldsymbol\kappa_k-\bar{\boldsymbol\kappa}_k|/\Delta l_k$ and $\tauh_k=(\tau_k-\bar\tau_k)/\Delta l_k$ are curvature and twist per unit length, $\mathbf z=(\kh^2/K_s^2,\ \tauh^2/T_s^2)$ with $K_s=20$\,m$^{-1}$, $T_s=10$\,rad/m, $s_E=0.05$\,J/m, $z_0=4$ (componentwise $\tanh$), and $g_w$ is a $2\!\to\!16\!\to\!16\!\to\!1$ tanh MLP (337 weights). Four properties are built in. Because $\phi_w$ depends on squared strains, $\phi_w$ and its gradient vanish at the natural shape, so the correction never moves the rest state. Because the network's slope at $\mathbf z=\mathbf 0$ is removed, $\phi_w=O(\kh^4+\tauh^4)$: $EI$ and $GJ$ remain the small-strain stiffnesses and the network describes only how the law departs from linear. Without this, a term linear in $\mathbf z$ is a change of $EI$ or $GJ$, the two parametrize the same directions, and the joint fit stalled in the resulting flat valley in our first attempts. The slope is removed through $z_0\tanh(\mathbf z/z_0)=\mathbf z+O(\mathbf z^3)$ so that $\phi_w$ stays bounded and the total energy bounded below. Because it depends on $|\boldsymbol\kappa|$, it is isotropic in the cross-section (the cable is round). Because it is an energy, the residual stays a gradient, the Jacobian stays symmetric, and Algorithm~\ref{alg:step} applies unchanged; Hessians of $E_w$ come from the same per-element automatic differentiation. The last layer starts at zero, so the untrained hybrid \emph{is} the calibrated baseline. The fallback of the proposal, a force-level residual for dissipative discrepancies, was not needed (Sec.~\ref{sec:results}).
+
+\emph{Fitting.} Both models minimize the multi-step centerline error $\frac1{|I|}\sum_i\mathrm{mean}_{n,k}\|\vx_k^n-\mathbf X_{i,k}^n\|^2$ of whole training programs, each rollout starting from the reference's observed rest state, with L-BFGS-B~\cite{byrd1995lbfgsb} and adjoint gradients. The hybrid fits $w$ jointly with $\log\boldsymbol\beta$, starting from the calibrated baseline, with a weight decay of $10^{-9}$\,m$^2$ on the weight matrices. Data are split by whole programs: 6 for training, 4 held out.
+
+\subsection{Planning benchmark}
+
+Each frozen model plans the 15 free translation control points of the gripper (box bounds $\pm15$\,cm) to minimize the tracking error of nodes 5, 10, 15 plus a small smoothness term, with L-BFGS-B and a budget of 40 iterations. The rotation schedule is prescribed and shared. All planners start from the same guess (gripper held still). Targets are the tracked-node paths of programs that no model was trained on: the 4 held-out programs and 8 more drawn with another seed (12 targets), plus 6 targets whose rotation offsets are twice as large as in training. Three planners are compared: \emph{oracle} (the reference physics in our solver), \emph{baseline} and \emph{hybrid}. Every plan is replayed open-loop in the reference. We report the replayed tracking RMSE, success (replayed RMSE $<5$\,mm), planning time, and each planner's predicted RMSE.
+
+\subsection{Reference conditions and the DisMech adapter}
+\label{sec:dismech}
+
+The reference that generates training data, targets and replays is DisMech~\cite{choi2024dismech} (Python release, commit \texttt{3d83a30}), run in its own environment and called through files. Four conditions cross two physics with two time steps: \emph{matched} ($EI_{nl}=0$, the baseline's model class) and \emph{mismatch} (the hardening law~\eqref{eq:Eb}), each at the model's $\Delta t=10$\,ms and at $\Delta t/4$ (\emph{fine}), a reference converged in time, in which the models' own time-discretization error becomes part of the mismatch.
+
+The adapter reproduces the scene in DisMech without modifying its source. (i) DisMech has no prescribed-motion interface, so the gripper DOFs~\eqref{eq:gripper} are written into its state before each step, and the reference frames of edges whose tangent changes are transported with them. (ii) DisMech's initial frame differs from ours ($\mathbf a_1=\vt\times\hat{\mathbf y}$ vs.\ $\vt\times(-\hat{\mathbf z})$); ours is written into its state before the springs record their natural strains, so both codes share the gripper's reference director. (iii) Its rod damping, $-0.005\,\eta\,\vu$ on node DOFs, equals $-c\M\vu$ on every free node for $0.005\,\eta=c\,m_{\text{node}}$; DisMech does not damp the edge angles. (iv) At this commit DisMech subtracts the gravity force twice in its force assembly; the adapter measures the factor (exactly 2) at start-up and divides $g$ by it. (v) The quartic term of~\eqref{eq:Eb} is added as a subclass of DisMech's bending energy, using its own curvature gradients and Hessians. (vi) Plain Newton in DisMech diverged on some gripper steps (it has no predictor), so its own Wolfe line search is enabled from the first iteration, with a force tolerance of $10^{-10}$\,N. (vii) DisMech starts Newton from the previous configuration; on the rare step where it still reaches its iteration limit, that step is redone as two steps of $\Delta t/2$ with the gripper command interpolated (recursively, at most three levels). This happened on \DMsplit{} of about \DMsteps{} simulated steps.
+
+%-------------------------------------------------------------------------------
+\section{Verification}
+\label{sec:verification}
+
+The proposal required the solver and its gradients to be verified before any fitting or planning. Table~\ref{tab:checks} and Fig.~\ref{fig:verify} summarize the checks; the midterm report has the details.
+
+\begin{table}[t]
+\caption{Verification of the solver. Rel.: relative error. FD: central finite differences (step $10^{-5}$) of a 100-step 3D rollout.}
+\label{tab:checks}
+\centering
+\footnotesize\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lcc}
+\toprule
+Check & Reference & Error \\
+\midrule
+Homework~3 rod, tip, 2\,s & course DER code & \HWdiff\,m \\
+Axial pull via gripper, force & $EA\,\delta/(L-2\bar l)$ & \AxialErr\ rel. \\
+Gripper roll to $3\pi$, moment & $GJ\phi/((N-2)\bar l)$ & \TwistErr\ rel. \\
+Cantilever, $\Lambda=30$, $N=41$ & elastica & \CantLargeErr\ rel. \\
+$\partial\ell/\partial(EI,GJ,c)$, $\partial\ell/\partial$ controls & FD & \GradWorst\ rel. \\
+$\partial\ell/\partial w$ (hybrid weights) & FD & $<10^{-5}$ rel. \\
+Rest shape, $\Delta t=10$\,ms & DisMech & \DMrest\,m \\
+10 programs, matched / mismatch & DisMech & \DMsolverMatched{} / \DMsolverMis\,$\mu$m \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/verify_dismech.pdf}
+\caption{Our solver against DisMech on the 10 calibration programs. Left: centerline RMSE between the two codes at the same time step (note $\mu$m). Right: DisMech at $\Delta t=10$\,ms against $\Delta t=2.5$\,ms, the time-discretization error that the \emph{fine} conditions add to the mismatch (mm).}
+\label{fig:verify}
+\end{figure}
+
+\emph{Course code and closed forms.} On the Homework~3 rod, the tip trajectories of this solver and the course's NumPy DER code differ by at most \HWdiff\,m over 2\,s. The residual difference is deliberate: the course code's hand-derived forces are exact only at freshly updated frames, while this solver also differentiates through the frame transport, which is what makes the Jacobian symmetric. Pulling and rolling the cable through the gripper reproduces the axial force and the end moment of closed-form solutions, including a roll past $2\pi$ that exercises the angle unwrapping in~\eqref{eq:gripper}. Under self-weight the DER follows the elastica~\cite{bisshopp1945} up to large loads, with a first-order error from the clamped node's Voronoi cell. On the benchmark the solution converges at first order in $\Delta t$; at the planning settings the discretization errors are \ConvDtErr\,mm in time and \ConvNErr\,mm in space.
+
+\emph{Gradients.} Adjoint gradients of a 100-step rollout match central finite differences to \GradWorst\ for the material parameters and the control points. For the hybrid, the assembled Jacobian with a nonzero learned term matches automatic differentiation of the residual, and gradients with respect to the network weights match finite differences along random directions; an untrained hybrid reproduces the baseline to $10^{-14}$\,m.
+
+\emph{DisMech.} With the adapter of Sec.~\ref{sec:dismech}, the settled rest shape agrees with ours to \DMrest\,m, because both codes reach the static equilibrium of the same discrete energy. Over the 10 calibration programs, trajectories agree to \DMsolverMatched\,$\mu$m (matched) and \DMsolverMis\,$\mu$m (mismatch) RMSE (Fig.~\ref{fig:verify}, left). This confirms the gripper boundary condition, the frame conventions, the damping equivalence, the gravity correction and the quartic bending term, and leaves the two codes' own differences (undamped edge angles in DisMech, frame transport at the gripper) at the micrometer level. Running DisMech at $\Delta t/4$ moves the trajectories by \DMdtErr\,mm RMSE on average (Fig.~\ref{fig:verify}, right), the same size as the planning errors below. The \emph{fine} conditions therefore add a real mismatch that neither model can represent by changing its constitutive law: implicit Euler's numerical damping at $\Delta t=10$\,ms.
+
+
+%-------------------------------------------------------------------------------
+\section{Results}
+\label{sec:results}
+
+\subsection{Fitting: prediction of held-out programs}
+
+\begin{table}[t]
+\caption{Fitted parameters (ratio to the reference's $EI$, $GJ$, $c$) and centerline RMSE in mm on the 6 training and 4 held-out programs. All references are DisMech.}
+\label{tab:fit}
+\centering
+\footnotesize\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{llccccc}
+\toprule
+Condition & Model & $EI$ & $GJ$ & $c$ & Train & Test \\
+\midrule
+\FitRows
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/hybrid_dm_mismatch.pdf}
+\caption{Mismatch condition. Left and middle: bending moment and torque of the reference law, the calibrated baseline and the fitted hybrid (gray band: up to the largest strain in the training data). Right: held-out centerline RMSE over time, mean of the 4 held-out programs.}
+\label{fig:hybrid}
+\end{figure*}
+
+Table~\ref{tab:fit} lists the fits. Under \emph{matched} physics the baseline recovers $EI$, $GJ$ and $c$ to within $10^{-4}$, and the hybrid, which starts there, stays there: the learned term has nothing to explain. Under the \emph{mismatch}, no quadratic law fits the hardening one, and the baseline's parameters stop being physical: it compensates with $EI$ at \CalEIMismatch$\times$ and $GJ$ at \CalGJMismatch$\times$ the true values and still misses held-out programs by \CalTestMismatch\,mm. The hybrid predicts them to \HybTestMismatch\,mm, \HybRatioMismatch$\times$ better, with $EI$, $GJ$ and $c$ back within 15\% of the truth. Within the strain range of the training data it recovers the reference law (Fig.~\ref{fig:hybrid}): the largest bending-moment error there is \LawErrHyb\ of the peak moment, against \LawErrBase\ for the baseline. Outside that range nothing constrains it. At $\kh=\MomentExtrapK$\,m$^{-1}$ its moment is \MomentExtrap\ below the reference, and above $\tauh\approx9$\,rad/m its torque grows faster than the reference's.
+
+In the \emph{fine} conditions part of the mismatch is implicit Euler's numerical damping, which no constitutive law can represent. Both models answer it by lowering $c$ (to \CalCMatchedFine{} and \CalCMismatchFine$\times$ for the baseline). The hybrid still improves the held-out error from \CalTestMismatchFine{} to \HybTestMismatchFine\,mm under the mismatch, but its learned law is no longer the reference's: at $\tauh=10$\,rad/m its torque is \FineTorqueRatio$\times$ the reference value. The network has absorbed the time-discretization error into the one place it was given, a constitutive law. The fit improves; the learned ``law'' is not a physical one.
+
+\subsection{Planning: replayed tracking error}
+
+\begin{table}[t]
+\caption{Planning benchmark, 12 targets per condition, every plan replayed open-loop in DisMech. Replayed tracking RMSE in mm (mean, median, max), success rate (replayed RMSE $<5$\,mm), mean $|$predicted $-$ replayed$|$ RMSE in mm, and median planning time in s. Oracle: the reference physics in our solver at the model time step.}
+\label{tab:bench}
+\centering
+\footnotesize\setlength{\tabcolsep}{2.6pt}
+\begin{tabular}{llcccccc}
+\toprule
+Condition & Planner & Mean & Med. & Max & Succ. & Gap & Time \\
+\midrule
+\BenchRows
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/benchmark_dm_mismatch.pdf}
+\caption{Mismatch condition: replayed tracking RMSE of each plan (log scale), on the 12 benchmark targets (left) and the 6 targets with larger rolls (right). Dashed line: success threshold.}
+\label{fig:bench}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/replay_dm_mismatch.pdf}
+\caption{Mismatch condition, target \ReplayTask, the one on which the two plans differ most. Top: side view; bottom: top view. Thick gray: target paths of the tracked nodes and target centerline at $t=1.5$\,s; colored and black: the same for the plan replayed in DisMech. Replayed RMSE: baseline \ReplayBase, hybrid \ReplayHyb\,mm.}
+\label{fig:replay}
+\end{figure}
+
+Table~\ref{tab:bench} and Fig.~\ref{fig:bench} give the benchmark. Under \emph{matched} physics the three planners are equivalent, as they should be: the calibrated baseline is the reference model, and the hybrid's learned term stayed at zero. The success rate of the oracle itself, below 100\%, is the limit of the task: 15 control points and a prescribed rotation cannot always track three nodes within 5\,mm.
+
+Under the \emph{mismatch}, the hybrid's plans are as good as the oracle's: \RepHybridMismatch\,mm mean replayed error and \SuccHybridMismatch{} success, against \RepOracleMismatch\,mm and \SuccOracleMismatch{} for the oracle, and \RepBaselineMismatch\,mm and \SuccBaselineMismatch{} for the baseline. The hybrid's plan is better than the baseline's on \HybWinsMismatch{} of \NTasksMismatch{} targets (Fig.~\ref{fig:replay}), and it closes \ClosedMismatch{} of the baseline's gap to the oracle. Just as important for a robot, the hybrid knows how well its plan will do: its predicted error differs from the replayed one by \GapHybridMismatch\,mm on average, the baseline's by \GapBaselineMismatch\,mm, in both directions. On the targets with larger rolls the difference grows. The hybrid stays at the oracle's level (\OodRepHybrid\,mm, \OodSuccHybrid{} success), while the baseline averages \OodRepBaseline\,mm, dominated by one plan that replays at \OodWorstBase\,mm, where its own model predicted \OodWorstBasePred\,mm. This is the failure the introduction warned about: the planner found a motion that its wrong stiffness model rated well. The hybrid did not show it, because these targets stayed close to the strain range it was trained on (largest twist rate \OodTmax\ vs.\ \TrainTmax\,rad/m in training).
+
+In the \emph{fine} conditions the oracle is no longer exact: it carries the time-discretization error, and the hybrid, fitted to the converged reference, beats it under the mismatch (\RepHybridMismatchFine{} vs.\ \RepOracleMismatchFine\,mm), with the baseline at \RepBaselineMismatchFine\,mm. All three planners fail on one target, where even the oracle replays at \FineHardOracle\,mm (hybrid \FineHardHybrid, baseline \FineHardBaseline\,mm): the plan relies on dynamics that implicit Euler at $\Delta t=10$\,ms gets wrong, and a constitutive correction cannot fix that. The planning cost of the learned term is modest: a hybrid plan takes \TimeHybridMismatch\,s against \TimeBaselineMismatch\,s for the baseline (median).
+
+%-------------------------------------------------------------------------------
+\section{Discussion}
+\label{sec:discussion}
+
+\emph{When does the learned term pay off?} Here, whenever the mismatch was in the constitutive law and the task stayed in the strain range of the data. Then a better prediction did become a better plan, and the hybrid's own error estimate could be trusted. The baseline failed in the way that matters for control: not only larger errors, but errors its planner could not see, up to a \OodWorstBase\,mm replay predicted at \OodWorstBasePred\,mm. Three design choices made the hybrid reliable. Its correction is an energy, so the solver, its Jacobian and its adjoint did not change. The correction has no quadratic part, so it does not compete with $EI$ and $GJ$; with the first version, whose network could also change the small-strain stiffness, the joint fit stalled at a training error of 2.4\,mm instead of \HybTrainMismatch\,mm. And the network enters only through two isotropic invariants, so 6 training programs determined it.
+
+\emph{Limitations.} (i) All data are simulated. DisMech is an independent code, but it implements the same discrete model, as the micrometer agreement shows; a real cable adds friction, hysteresis, and anisotropy that this energy cannot express. (ii) The mismatch was chosen by us, and it is representable: a smooth isotropic law of $|\kh|^2$ and $\tauh^2$ is exactly what the network can learn. (iii) Outside the training strain range the learned law is unconstrained (Fig.~\ref{fig:hybrid}); a planner that seeks larger strains, or a task that needs them, would meet it. The benchmark's larger rolls did not reach that regime. (iv) When the mismatch is not constitutive, as with the time-discretization error of the fine conditions, the hybrid still helps, but its learned law becomes a fitting device (a torsion law \FineTorqueRatio$\times$ too stiff), and nothing in the fit signals this. A dissipative or force-level residual, the proposal's fallback, would be the right place for such errors. (v) Space convergence was not part of the reference: both codes use the same 21 nodes, whose discretization error (\ConvNErr\,mm) is shared and therefore invisible here. (vi) One cable, one scene, one planner budget, and 12 plus 6 targets per condition; the success rates move in steps of 8\%.
+
+%-------------------------------------------------------------------------------
+\section{Conclusion}
+\label{sec:conclusion}
+
+With the solver, the data, and the planner fixed, adding one learned energy term to a calibrated DER changed the executed control task in three ways under a constitutive mismatch: the replayed error fell to the oracle's, the planner's own error estimate became trustworthy, and a gross failure of the baseline on larger rolls disappeared. Under matched physics the term stayed at zero and changed nothing. Its limits are those of its data and of its form: it is reliable inside the strain range it was trained on, and it is a physical law only when the mismatch is one.
+
+
+
+
+\begin{thebibliography}{10}
+
+\bibitem{bergou2008}
+M.~Bergou, M.~Wardetzky, S.~Robinson, B.~Audoly, and E.~Grinspun, ``Discrete elastic rods,'' \emph{ACM Transactions on Graphics}, vol.~27, no.~3, Art.~63, 2008.
+
+\bibitem{bergou2010viscous}
+M.~Bergou, B.~Audoly, E.~Vouga, M.~Wardetzky, and E.~Grinspun, ``Discrete viscous threads,'' \emph{ACM Transactions on Graphics}, vol.~29, no.~4, Art.~116, 2010.
+
+\bibitem{choi2024dismech}
+A.~Choi, R.~Jing, A.~P.~Sabelhaus, and M.~K.~Jawed, ``DisMech: A discrete differential geometry-based physical simulator for soft robots and structures,'' \emph{IEEE Robotics and Automation Letters}, vol.~9, no.~4, pp.~3483--3490, 2024.
+
+\bibitem{chen2025deform}
+Y.~Chen \emph{et al.}, ``Differentiable discrete elastic rods for real-time modeling of deformable linear objects,'' in \emph{Proc.\ 8th Conference on Robot Learning}, PMLR, vol.~270, pp.~2996--3014, 2025.
+
+\bibitem{cao2026dlolab}
+J.~Cao, Y.~Wang, Z.~Xiong, C.~Lin, Z.~Chen, and C.~Gan, ``DLO-Lab: Benchmarking deformable linear object manipulations with differentiable physics,'' in \emph{Proc.\ 43rd International Conference on Machine Learning}, PMLR, vol.~306, pp.~11581--11605, 2026.
+
+\bibitem{ying2026routing}
+C.~Ying and K.~Yamazaki, ``Trajectory generation for contact-based routing of deformable linear objects using model predictive control using differentiable simulations,'' \emph{Robotics and Autonomous Systems}, vol.~204, Art.~105562, 2026.
+
+\bibitem{liang2019cloth}
+J.~Liang, M.~C.~Lin, and V.~Koltun, ``Differentiable cloth simulation for inverse problems,'' in \emph{Advances in Neural Information Processing Systems}, vol.~32, 2019.
+
+\bibitem{byrd1995lbfgsb}
+R.~H.~Byrd, P.~Lu, J.~Nocedal, and C.~Zhu, ``A limited memory algorithm for bound constrained optimization,'' \emph{SIAM Journal on Scientific Computing}, vol.~16, no.~5, pp.~1190--1208, 1995.
+
+\bibitem{bisshopp1945}
+K.~E.~Bisshopp and D.~C.~Drucker, ``Large deflection of cantilever beams,'' \emph{Quarterly of Applied Mathematics}, vol.~3, no.~3, pp.~272--275, 1945.
+
+\bibitem{ajay2018augmenting}
+A.~Ajay, J.~Wu, N.~Fazeli, M.~Bauza, L.~P.~Kaelbling, J.~B.~Tenenbaum, and A.~Rodriguez, ``Augmenting physical simulators with stochastic neural networks: Case study of planar pushing and bouncing,'' in \emph{Proc.\ IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS)}, 2018.
+
+\end{thebibliography}
+
+\end{document}

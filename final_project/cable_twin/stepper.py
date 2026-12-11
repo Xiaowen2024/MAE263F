@@ -30,7 +30,8 @@ import jax.numpy as jnp
 import numpy as np
 
 from . import frame_util as fu
-from .elastics import bend_forces, elastic_energy, stretch_forces, twist_forces
+from .elastics import (bend_forces, correction_forces, elastic_energy, stretch_forces,
+                       twist_forces)
 from .rod import RodParams, RodState
 
 
@@ -49,7 +50,7 @@ def internal_forces(q, prev: RodState, rod: RodParams):
     def energy(q_):
         return elastic_energy(q_, prev.a1, prev.q, prev.ref_twist, rod.ref_len, rod.kappa_bar,
                               rod.twist_bar, rod.voronoi_len, rod.EA, rod.EI, rod.GJ,
-                              EI_nl=rod.EI_nl)
+                              EI_nl=rod.EI_nl, corr=rod.corr)
     return -jax.grad(energy)(q) + rod.Fg
 
 
@@ -66,6 +67,10 @@ def residual_and_jacobian(q, prev: RodState, rod: RodParams, dt):
                          rod.EI, EI_nl=rod.EI_nl)
     Ft, Jt = twist_forces(q, prev.a1, prev.q, prev.ref_twist, rod.twist_bar, rod.voronoi_len,
                           rod.GJ)
+    if rod.corr is not None:
+        Fc, Jc = correction_forces(q, prev.a1, prev.q, prev.ref_twist, rod.kappa_bar,
+                                   rod.twist_bar, rod.voronoi_len, rod.corr)
+        Fb, Jb = Fb + Fc, Jb + Jc
     v = (q - prev.q) / dt
     f = (rod.mass / dt * (v - prev.u) + rod.damping * rod.mass * v
          - (Fs + Fb + Ft + rod.Fg))
@@ -141,7 +146,8 @@ def incremental_potential(q, prev: RodState, rod: RodParams, dt):
     inertia = 0.5 * jnp.sum(rod.mass * pred**2) / dt**2
     damp = 0.5 * rod.damping * jnp.sum(rod.mass * dqn**2) / dt
     E = elastic_energy(q, prev.a1, prev.q, prev.ref_twist, rod.ref_len, rod.kappa_bar,
-                       rod.twist_bar, rod.voronoi_len, rod.EA, rod.EI, rod.GJ, EI_nl=rod.EI_nl)
+                       rod.twist_bar, rod.voronoi_len, rod.EA, rod.EI, rod.GJ, EI_nl=rod.EI_nl,
+                       corr=rod.corr)
     return inertia + damp + E - jnp.dot(rod.Fg, q)
 
 
@@ -151,8 +157,13 @@ def incremental_potential(q, prev: RodState, rod: RodParams, dt):
 
 @partial(jax.custom_vjp, nondiff_argnums=(3, 4))
 def solve_step(prev: RodState, rod: RodParams, bc_values, bc: "Constraints", opt: SolverOptions):
-    """New configuration q* with q*[bc.fixed] = bc_values and f(q*)[bc.free] = 0."""
-    return _solve(prev, rod, bc_values, bc, opt)[0]
+    """New configuration q* with q*[bc.fixed] = bc_values and f(q*)[bc.free] = 0.
+
+    If Newton does not converge, q* is NaN: a non-converged state is not a root,
+    so the adjoint would return a wrong gradient. Optimizers treat a NaN loss as
+    a rejected probe."""
+    q, ok, _, _ = _solve(prev, rod, bc_values, bc, opt)
+    return jnp.where(ok, q, jnp.nan)
 
 
 def _solve(prev, rod, bc_values, bc, opt):

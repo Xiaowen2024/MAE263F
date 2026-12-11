@@ -12,6 +12,9 @@ Energies (linear elastic, same as homework 3):
     E_t = 1/2 GJ  (tau - tau_bar)^2 / l_k            (per interior node)
 kappa and tau are integrated quantities (as in the course notes).
 
+A learned correction (hybrid model, see learned.py) can be added through `corr`;
+it is None for the physics-only models.
+
 The quartic bending term is off by default (EI_nl = 0). With curvature per unit
 length k = |kappa - kappa_bar| / l_k it gives the bending moment
 M = EI k (1 + (EI_nl / EI) k^2): a stiffening cable whose deviation from the
@@ -37,6 +40,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from . import frame_util as fu
+from . import learned
 from .geometry import n_vertices, node_dofs
 
 
@@ -112,6 +116,15 @@ def twist_energy_local(x11, a1_prev, t_prev, ref_twist_guess, twist_bar, voronoi
     return 0.5 * GJ * (tau - twist_bar) ** 2 / voronoi_len
 
 
+def correction_energy_local(x11, a1_prev, t_prev, ref_twist_guess, kappa_bar, twist_bar,
+                            voronoi_len, corr):
+    """Learned correction l_k * phi_w(khat, tauhat) at one interior node (see learned)."""
+    kappa, tau = bend_twist_strains(x11, a1_prev, t_prev, ref_twist_guess)
+    khat = (kappa - kappa_bar) / voronoi_len
+    tauhat = (tau - twist_bar) / voronoi_len
+    return voronoi_len * learned.density(corr, khat, tauhat)
+
+
 # ---------------------------------------------------------------------------
 # Assembly
 # ---------------------------------------------------------------------------
@@ -169,8 +182,18 @@ def twist_forces(q, a1_prev, q_prev, ref_twist_prev, twist_bar, voronoi_len, GJ)
     return F, J
 
 
+def correction_forces(q, a1_prev, q_prev, ref_twist_prev, kappa_bar, twist_bar, voronoi_len,
+                      corr):
+    """Force and Jacobian of the learned correction (hybrid model)."""
+    dofs = bend_twist_stencil(n_vertices(q.shape[0]))
+    a1p, tp = _prev_edge_data(a1_prev, q_prev)
+    _, F, J = _assemble(correction_energy_local, q, dofs,
+                        (a1p, tp, ref_twist_prev, kappa_bar, twist_bar, voronoi_len), (corr,))
+    return F, J
+
+
 def elastic_energy(q, a1_prev, q_prev, ref_twist_prev, ref_len, kappa_bar, twist_bar,
-                   voronoi_len, EA, EI1, GJ, EI2=None, EI_nl=0.0):
+                   voronoi_len, EA, EI1, GJ, EI2=None, EI_nl=0.0, corr=None):
     """Total elastic energy (scalar), e.g. for jax.grad with respect to stiffnesses."""
     EI2 = EI1 if EI2 is None else EI2
     nv = n_vertices(q.shape[0])
@@ -182,4 +205,9 @@ def elastic_energy(q, a1_prev, q_prev, ref_twist_prev, ref_len, kappa_bar, twist
         xb, a1p, tp, ref_twist_prev, kappa_bar, voronoi_len, EI1, EI2, EI_nl)
     Et = jax.vmap(twist_energy_local, in_axes=(0, 0, 0, 0, 0, 0, None))(
         xb, a1p, tp, ref_twist_prev, twist_bar, voronoi_len, GJ)
-    return jnp.sum(Es) + jnp.sum(Eb) + jnp.sum(Et)
+    E = jnp.sum(Es) + jnp.sum(Eb) + jnp.sum(Et)
+    if corr is not None:
+        Ec = jax.vmap(correction_energy_local, in_axes=(0, 0, 0, 0, 0, 0, 0, None))(
+            xb, a1p, tp, ref_twist_prev, kappa_bar, twist_bar, voronoi_len, corr)
+        E = E + jnp.sum(Ec)
+    return E

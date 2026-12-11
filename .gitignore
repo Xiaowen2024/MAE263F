@@ -15,3 +15,7 @@ final_project/results/logs/
 *.log
 *.out
 *.synctex.gz
+
+# third-party reference simulator (cloned, see final_project/README.md)
+final_project/external/
+final_project/results/dismech/

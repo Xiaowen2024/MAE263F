@@ -39,6 +39,7 @@ class RodParams(NamedTuple):
     GJ: float                 # twisting stiffness [N m^2]
     damping: float = 0.0      # mass-proportional viscous damping c [1/s]: F_d = -c M u
     EI_nl: float = 0.0        # quartic bending coefficient [N m^4] (0 = linear elastic)
+    corr: object = None       # learned-correction weights (hybrid model), see learned.py
 
 
 def make_rod(nodes, E, nu, rho, r0, g=(0.0, 0.0, -9.81), mass_lengths=None,

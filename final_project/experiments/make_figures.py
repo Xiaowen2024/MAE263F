@@ -154,6 +154,81 @@ def fig_planning():
     save(fig, "planning")
 
 
+def fig_hybrid(cond="mismatch"):
+    """Constitutive laws of the three models, and held-out error over time."""
+    h = json.load(open(RESULTS / f"hybrid_{cond}.json"))
+    c = json.load(open(RESULTS / f"calibrate_{cond}.json"))
+    L = h["laws"]
+    fig, (a, b, d) = plt.subplots(1, 3, figsize=(7.0, 1.75), gridspec_kw=dict(wspace=0.38))
+    style = [("reference", GRAY, "-", 3.0, "Reference (true)"),
+             ("baseline", ORANGE, "--", 1.2, "Baseline"),
+             ("hybrid", BLUE, "-", 1.2, "Hybrid")]
+    for k, col, ls, lw, lab in style:
+        a.plot(L[k]["k"], 1e3 * np.array(L[k]["M"]), color=col, ls=ls, lw=lw, label=lab)
+        b.plot(L[k]["tau"], 1e3 * np.array(L[k]["T"]), color=col, ls=ls, lw=lw, label=lab)
+    rng = json.load(open(RESULTS / f"strain_range_{cond}.json"))["train"]
+    for ax, key in ((a, "khat"), (b, "tauhat")):     # strains covered by the training data
+        ax.axvspan(0, max(r[key][2] for r in rng), color="#eeeeee", zorder=0, lw=0)
+    b.text(0.4, 0.95, "range in\ntraining data", transform=b.get_xaxis_transform(), fontsize=6,
+           color="#555555", va="top")
+    a.set_xlabel(r"Curvature $|\hat\kappa|$ [1/m]")
+    a.set_ylabel("Bending moment [mN m]")
+    a.legend(loc="upper left", handlelength=1.8, fontsize=6)
+    b.set_xlabel(r"Twist rate $\hat\tau$ [rad/m]")
+    b.set_ylabel("Torque [mN m]")
+    t = DT * np.arange(1, len(h["test_rmse_t"][0]) + 1)
+    for T, col, ls, lab in [(c["test_rmse_t_fit"], ORANGE, "--", "Baseline"),
+                            (h["test_rmse_t"], BLUE, "-", "Hybrid")]:
+        d.semilogy(t, 1e3 * np.sqrt(np.mean(np.array(T) ** 2, 0)), color=col, ls=ls, label=lab)
+    d.set_xlabel("Time $t$ [s]")
+    d.set_ylabel("Held-out RMSE [mm]")
+    d.legend(loc="lower right", handlelength=1.8)
+    save(fig, "hybrid" if cond == "mismatch" else f"hybrid_{cond}")
+
+
+def fig_benchmark(cond="mismatch"):
+    """Benchmark: replayed (bars) and predicted (ticks) RMSE per target."""
+    from plan import TOL
+    sets = [(f"bench_{cond}.json", "Held-out targets")]
+    if (RESULTS / f"bench_{cond}_ood.json").exists():
+        sets.append((f"bench_{cond}_ood.json", "Larger rolls than in training"))
+    rows = [json.load(open(RESULTS / f)) for f, _ in sets]
+    ntask = [len({r["task"] for r in rr}) for rr in rows]
+    fig, axes = plt.subplots(1, len(sets), figsize=(7.0, 1.7), sharey=True, squeeze=False,
+                             gridspec_kw=dict(width_ratios=ntask, wspace=0.05))
+    planners = [("oracle", GRAY, "Oracle"), ("baseline", ORANGE, "Baseline"),
+                ("hybrid", BLUE, "Hybrid")]
+    w = 0.27
+    for ax, rr, (_, title) in zip(axes[0], rows, sets):
+        tasks = sorted({r["task"] for r in rr})
+        x = np.arange(len(tasks))
+        for j, (p, c, lab) in enumerate(planners):
+            get = lambda k: np.array([1e3 * next(r[k] for r in rr if r["task"] == t and r["planner"] == p)
+                                      for t in tasks])
+            xs = x + (j - 1) * w
+            ax.bar(xs, get("replayed_rmse"), w * 0.9, color=c, lw=0, label=lab + ", replayed")
+            ax.scatter(xs, get("predicted_rmse"), marker="_", s=40, color=INK, lw=1.0, zorder=3,
+                       label="Predicted by own model" if j == 0 else None)
+        ax.axhline(1e3 * TOL, color=INK, lw=0.6, ls=":")
+        ax.set_yscale("log")
+        ax.set_ylim(0.5, 200)
+        ax.set_axisbelow(True)
+        ax.set_xticks(x, [str(i + 1) for i in range(len(tasks))])
+        ax.set_title(title, fontsize=7)
+        ax.set_xlabel("Target")
+        ax.grid(axis="x", visible=False)
+    axes[0, 0].set_ylabel("Tracking RMSE [mm]")
+    from matplotlib.ticker import FixedLocator, FuncFormatter, NullLocator
+    axes[0, 0].yaxis.set_major_locator(FixedLocator([1, 5, 10, 100]))
+    axes[0, 0].yaxis.set_minor_locator(NullLocator())
+    axes[0, 0].yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+    axes[0, 0].legend(ncol=4, fontsize=6, loc="upper left", bbox_to_anchor=(0.0, 1.3),
+                      handlelength=1.4)
+    save(fig, "benchmark" if cond == "mismatch" else f"benchmark_{cond}")
+
+
 if __name__ == "__main__":
-    for name in sys.argv[1:] or ["hw3", "convergence", "rollout", "calibration", "planning"]:
-        globals()[f"fig_{name}"]()
+    # name or name:condition, e.g. hybrid:dm_mismatch_fine
+    for arg in sys.argv[1:] or ["hw3", "convergence", "rollout", "calibration", "planning"]:
+        name, *cond = arg.split(":")
+        globals()[f"fig_{name}"](*cond)

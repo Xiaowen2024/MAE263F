@@ -1,9 +1,11 @@
 """R1: calibrate the physics-only baseline (EI, GJ, c) from multi-step trajectories.
 
-Two reference conditions (proposal Sec. IV-A):
+Reference conditions (proposal Sec. IV-A), see CONDITIONS:
   matched   reference = the same quadratic DER model (true parameters known)
   mismatch  reference has an extra quartic bending term, EI_nl = EI / kappa_c^2,
             kappa_c = 15 1/m (the bending moment doubles at |kappa| = 15 1/m)
+  dm_*      the same physics simulated by DisMech (dismech_ref.py) instead of
+            cable_twin; *_fine runs DisMech at dt / 4 (a time-converged reference)
 
 Data: random motion programs (gripper translation + rotation splines, 1.5 s each),
 split by whole program: 6 for training, 4 held out. Every rollout starts from
@@ -23,6 +25,7 @@ from common import RESULTS, np, jax, jnp, sc, random_programs
 from scipy.optimize import minimize
 
 from cable_twin import sim
+from cable_twin.boundary import make_setup
 from cable_twin.geometry import positions
 
 KAPPA_C = 15.0
@@ -31,14 +34,63 @@ N_TRAIN, N_TEST = 6, 4
 INIT_SCALE = dict(EI=0.5, GJ=2.0, damping=0.3)   # initial guess = true value x scale
 
 
+# name: (quartic bending in the reference, reference simulator, DisMech substeps per step)
+CONDITIONS = {
+    "matched": (False, "own", 1),
+    "mismatch": (True, "own", 1),
+    "dm_matched": (False, "dismech", 1),
+    "dm_mismatch": (True, "dismech", 1),
+    "dm_matched_fine": (False, "dismech", 4),      # time-converged reference (dt / 4)
+    "dm_mismatch_fine": (True, "dismech", 4),
+}
+
+
 def reference(cond):
+    """Scene config, true-physics RodParams (in cable_twin), the reference's rest
+    state (the observed initial state of every rollout) and the boundary set-up."""
+    quartic, src, substeps = CONDITIONS[cond]
     cfg = sc.CableConfig()
-    rod, s0 = sc.make(cfg)
-    if cond == "mismatch":
+    if quartic:
+        rod, _ = sc.make(cfg)
         cfg = replace(cfg, EI_nl=float(rod.EI) / KAPPA_C**2)
-        rod, s0 = sc.make(cfg)
-    s_init, setup = sc.settle(cfg, rod, s0)
+    rod, s0 = sc.make(cfg)
+    if src == "own":
+        s_init, setup = sc.settle(cfg, rod, s0)
+    else:
+        import dismech_bridge
+        out = dismech_bridge.simulate(cfg, np.zeros((0, 1, 3)), np.zeros((0, 1, 3)), substeps)
+        s_init = s0._replace(q=jnp.asarray(out["q_rest"]), u=jnp.zeros_like(s0.u),
+                             a1=jnp.asarray(out["a1_rest"]),
+                             ref_twist=jnp.asarray(out["ref_twist_rest"]), t=jnp.asarray(0.0))
+        setup = make_setup(s0)
     return cfg, rod, s_init, setup
+
+
+def trajectories(cond, progs, ref=None, strains=False):
+    """Reference node trajectories (T, nv, 3) for a list of (P, Rv) programs.
+    With strains, also |khat| and tauhat per step and interior node (DisMech only)."""
+    quartic, src, substeps = CONDITIONS[cond]
+    cfg, rod, s_init, setup = ref or reference(cond)
+    if src == "own":
+        assert not strains
+        opt = sc.options(cfg)
+        roll = jax.jit(lambda P, Rv: sim.rollout_with_info(s_init, rod, P, Rv, setup, opt))
+        X = []
+        for P, Rv in progs:
+            _, qs, (ok, _, _) = roll(P, Rv)
+            assert bool(np.all(ok)), "Newton did not converge in a reference rollout"
+            X.append(np.asarray(node_traj(qs)))
+        return X
+    import dismech_bridge
+    out = dismech_bridge.simulate(cfg, np.stack([np.asarray(p[0]) for p in progs]),
+                                  np.stack([np.asarray(p[1]) for p in progs]), substeps)
+    assert bool(np.all(out["ok"])), "DisMech did not converge in a reference rollout"
+    X = list(out["X"])
+    if not strains:
+        return X
+    vor = np.asarray(rod.voronoi_len)
+    k = np.linalg.norm(out["kappa"] - np.asarray(rod.kappa_bar), axis=-1) / vor
+    return X, k, (out["tau"] - np.asarray(rod.twist_bar)) / vor
 
 
 def programs(s_init):
@@ -66,7 +118,7 @@ def main(cond):
         assert bool(np.all(ok)), "Newton did not converge in a rollout"
         return np.asarray(node_traj(qs))
 
-    X_ref = [checked(rod_ref, P, Rv) for P, Rv in progs]
+    X_ref = trajectories(cond, progs, ref=(cfg, rod_ref, s_init, setup))
 
     # the baseline: quadratic model, same solver, unknown (EI, GJ, c)
     rod_base = rod_ref._replace(EI_nl=0.0)
